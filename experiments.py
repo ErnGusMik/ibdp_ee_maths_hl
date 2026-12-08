@@ -1,25 +1,36 @@
 
+"""Reproducible experiments comparing BSGS and Pollard's rho."""
+
 import csv
+import gc
 import random
 import statistics
 import time
+import tracemalloc
+
 from dataclasses import dataclass
 from math import sqrt
 from pathlib import Path
 
 from elliptic_curve import EllipticCurve, Point
 from bsgs import baby_step_giant_step
-from pollards_rho import pollards_rho
+from pollards_rho import pollards_rho, RhoFailure
 
 
-# -----------------------------
-# EXPERIMENT CONFIGURATION
-# -----------------------------
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-FIELD_PRIMES = [211, 503, 1009, 2003, 5003, 10007]
+FIELD_PRIMES = [
+    211, 503, 1009, 2003, 5003,
+    10007, 20011, 40009, 70001, 100003
+]
 
-RHO_TRIALS = 30
+INSTANCES_PER_FIELD = 5
+RHO_TRIALS = 100
 MASTER_SEED = 2027
+
+RHO_MAX_RESTARTS = 100
 
 OUTPUT_DIR = Path("results")
 
@@ -34,39 +45,38 @@ class Instance:
     curve_order: int
 
 
-# -----------------------------
-# FINITE GROUP CONSTRUCTION
-# -----------------------------
+# ============================================================
+# PRIME FACTORS AND CURVE POINT COUNTING
+# ============================================================
 
-def distinct_prime_factors(value: int) -> list[int]:
-    """Find the distinct prime factors of a positive integer."""
+def prime_factors(number: int) -> list[int]:
+    """Return all distinct prime factors."""
     factors = []
-    divisor = 2
+    d = 2
 
-    while divisor * divisor <= value:
-        if value % divisor == 0:
-            factors.append(divisor)
+    while d * d <= number:
+        if number % d == 0:
+            factors.append(d)
 
-            while value % divisor == 0:
-                value //= divisor
+            while number % d == 0:
+                number //= d
 
-        divisor += 1 if divisor == 2 else 2
+        d += 1 if d == 2 else 2
 
-    if value > 1:
-        factors.append(value)
+    if number > 1:
+        factors.append(number)
 
     return factors
 
 
 def square_root_table(p: int) -> dict[int, int]:
     """
-    Map each quadratic residue modulo p to one
-    possible square root.
+    Map each quadratic residue to one square root.
     """
     roots = {}
 
     for y in range(p):
-        roots.setdefault((y * y) % p, y)
+        roots.setdefault(y * y % p, y)
 
     return roots
 
@@ -78,17 +88,13 @@ def count_curve_points(
     roots: dict[int, int]
 ) -> int:
     """
-    Count E(F_p), including the point at infinity.
-
-    For each x:
-      RHS = 0        -> one y value
-      RHS nonzero QR -> two y values
-      otherwise      -> no y values
+    Count all points on the curve over F_p,
+    including the point at infinity.
     """
-    total = 1  # Point at infinity
+    total = 1
 
     for x in range(p):
-        rhs = (x**3 + a*x + b) % p
+        rhs = (x*x*x + a*x + b) % p
 
         if rhs == 0:
             total += 1
@@ -98,52 +104,53 @@ def count_curve_points(
     return total
 
 
+# ============================================================
+# GENERATE ONE VALID ECDLP INSTANCE
+# ============================================================
+
 def generate_instance(
     p: int,
     seed: int,
-    max_attempts: int = 200
+    min_n: int | None = None
 ) -> Instance:
-    """
-    Generate a nonsingular curve over F_p and find
-    a point P generating a prime-order subgroup.
 
-    The largest prime factor of the curve order
-    is used as the target subgroup order.
-    """
     rng = random.Random(seed)
     roots = square_root_table(p)
 
-    for _ in range(max_attempts):
+    threshold = (
+        max(11, p // 8)
+        if min_n is None else min_n
+    )
 
+    for _ in range(1000):
         a = rng.randrange(p)
         b = rng.randrange(p)
 
-        if (4 * a**3 + 27 * b**2) % p == 0:
+        # Reject singular curves.
+        if (4*a*a*a + 27*b*b) % p == 0:
             continue
 
-        order = count_curve_points(p, a, b, roots)
+        N = count_curve_points(p, a, b, roots)
 
-        factors = distinct_prime_factors(order)
+        factors = prime_factors(N)
 
         if not factors:
             continue
 
+        # Largest prime factor of the curve order.
         n = max(factors)
 
-        # Prefer a reasonably large prime-order subgroup.
-        if n < max(11, p // 8):
+        if n < threshold:
             continue
 
         curve = EllipticCurve(p, a, b)
 
-        # Lagrange's theorem guarantees n divides N.
-        cofactor = order // n
+        cofactor = N // n
 
-        # Find a point of order n.
-        for _ in range(500):
-
+        # Find P of order n.
+        for _ in range(200):
             x = rng.randrange(p)
-            rhs = (x**3 + a*x + b) % p
+            rhs = (x*x*x + a*x + b) % p
 
             if rhs not in roots:
                 continue
@@ -155,287 +162,402 @@ def generate_instance(
 
             candidate = (x, y)
 
-            P = curve.multiply(cofactor, candidate)
+            P = curve.multiply(
+                cofactor, candidate
+            )
 
-            # Since n is prime, any nonidentity
-            # point in this subgroup has order n.
             if P is None:
                 continue
 
-            # Explicit validation.
+            # Because n is prime, P != O and nP = O
+            # establish that P has order n.
             if curve.multiply(n, P) is not None:
-                raise AssertionError("Invalid subgroup order.")
+                raise AssertionError(
+                    "Invalid generator order"
+                )
 
             secret = rng.randrange(1, n)
             Q = curve.multiply(secret, P)
 
             assert Q is not None
-            assert curve.is_on_curve(P)
             assert curve.is_on_curve(Q)
 
+            # Exclude instance generation from measurements.
             curve.reset_counter()
 
             return Instance(
-                curve=curve,
-                P=P,
-                Q=Q,
-                n=n,
-                secret=secret,
-                curve_order=order,
+                curve, P, Q, n, secret, N
             )
 
     raise RuntimeError(
-        f"Could not generate a suitable subgroup for p={p}"
+        f"No suitable curve found for p={p}"
     )
 
 
-# -----------------------------
-# MEASUREMENT
-# -----------------------------
+# ============================================================
+# SOLVE ONE INSTANCE
+# ============================================================
 
-def measure_bsgs(instance: Instance) -> dict:
-    curve = instance.curve
-    curve.reset_counter()
-
-    start = time.perf_counter_ns()
-
-    result = baby_step_giant_step(
-        curve, instance.P, instance.Q, instance.n
-    )
-
-    elapsed = time.perf_counter_ns() - start
-
-    if result.k != instance.secret:
-        raise AssertionError("BSGS recovered the wrong k.")
-
-    return {
-        "algorithm": "BSGS",
-        "trial": 1,
-        "success": True,
-        "n": instance.n,
-        "group_operations": result.group_operations,
-        "stored_states": result.stored_points,
-        "elapsed_ms": elapsed / 1_000_000,
-        "rounds": result.giant_steps,
-        "restarts": 0,
-    }
-
-
-def measure_rho(
+def solve(
     instance: Instance,
+    algorithm: str,
+    seed: int
+):
+    c = instance.curve
+
+    if algorithm == "BSGS":
+        return baby_step_giant_step(
+            c, instance.P, instance.Q, instance.n
+        )
+
+    return pollards_rho(
+        c,
+        instance.P,
+        instance.Q,
+        instance.n,
+        seed=seed,
+        max_restarts=RHO_MAX_RESTARTS
+    )
+
+
+# ============================================================
+# MEASURE ONE ALGORITHM RUN
+# ============================================================
+
+def measure(
+    instance: Instance,
+    algorithm: str,
     trial: int,
     seed: int
 ) -> dict:
-    curve = instance.curve
-    curve.reset_counter()
+    """
+    Run once for time and operation counts.
+
+    Repeat with the same seed for peak Python memory.
+    Verification takes place outside timing.
+    """
+
+    c = instance.curve
+    c.reset_counter()
+
+    # --------------------------------------------------------
+    # FIRST RUN: TIME AND GROUP OPERATIONS
+    # --------------------------------------------------------
 
     start = time.perf_counter_ns()
 
     try:
-        result = pollards_rho(
-            curve,
-            instance.P,
-            instance.Q,
-            instance.n,
-            seed=seed,
-            max_restarts=30,
-        )
+        result = solve(instance, algorithm, seed)
+        error = None
 
-        elapsed = time.perf_counter_ns() - start
+    except RhoFailure as exc:
+        result = None
+        error = exc
+
+    elapsed_ms = (
+        time.perf_counter_ns() - start
+    ) / 1_000_000
+
+    operations = c.group_operations
+
+    # Verify a successful answer, outside timing.
+    if result is not None:
 
         if result.k != instance.secret:
-            raise AssertionError("Rho recovered the wrong k.")
-
-        return {
-            "algorithm": "Pollard rho",
-            "trial": trial,
-            "success": True,
-            "n": instance.n,
-            "group_operations": result.group_operations,
-            "stored_states": result.stored_states,
-            "elapsed_ms": elapsed / 1_000_000,
-            "rounds": result.rounds,
-            "restarts": result.restarts,
-        }
-
-    except RuntimeError:
-        elapsed = time.perf_counter_ns() - start
-
-        # Record failures rather than discarding them.
-        return {
-            "algorithm": "Pollard rho",
-            "trial": trial,
-            "success": False,
-            "n": instance.n,
-            "group_operations": curve.group_operations,
-            "stored_states": 3,
-            "elapsed_ms": elapsed / 1_000_000,
-            "rounds": "",
-            "restarts": "",
-        }
-
-
-# -----------------------------
-# SUMMARIES AND CSV OUTPUT
-# -----------------------------
-
-def summarize(rows: list[dict]) -> list[dict]:
-    summaries = []
-
-    groups = sorted({
-        (row["algorithm"], row["n"])
-        for row in rows
-    })
-
-    for algorithm, n in groups:
-
-        matching = [
-            row for row in rows
-            if row["algorithm"] == algorithm and row["n"] == n
-        ]
-
-        successful = [
-            row for row in matching if row["success"]
-        ]
-
-        if not successful:
-            raise RuntimeError(
-                f"No successful runs for {algorithm}, n={n}"
+            raise AssertionError(
+                f"Wrong discrete logarithm in {algorithm}"
             )
 
-        operations = [
-            row["group_operations"] for row in successful
-        ]
+        if c.multiply(
+            result.k, instance.P
+        ) != instance.Q:
+            raise AssertionError(
+                "Recovered scalar fails kP = Q"
+            )
 
-        runtimes = [
-            row["elapsed_ms"] for row in successful
-        ]
+        c.reset_counter()
 
-        storage = [
-            row["stored_states"] for row in successful
-        ]
+    # --------------------------------------------------------
+    # SECOND RUN: PEAK PYTHON MEMORY
+    # --------------------------------------------------------
 
-        mean_operations = statistics.mean(operations)
+    c.reset_counter()
+    gc.collect()
 
-        summaries.append({
-            "algorithm": algorithm,
-            "n": n,
-            "sqrt_n": sqrt(n),
-            "trials": len(matching),
-            "successes": len(successful),
-            "failures": len(matching) - len(successful),
-            "mean_operations": mean_operations,
-            "median_operations": statistics.median(operations),
-            "sd_operations": (
-                statistics.stdev(operations)
-                if len(operations) > 1 else 0
-            ),
-            "mean_runtime_ms": statistics.mean(runtimes),
-            "mean_stored_states": statistics.mean(storage),
-            "normalized_operations": mean_operations / sqrt(n),
-        })
+    tracemalloc.start()
 
-    return summaries
+    try:
+        try:
+            second = solve(instance, algorithm, seed)
+            second_failed = False
+
+        except RhoFailure:
+            second = None
+            second_failed = True
+
+        _, peak = tracemalloc.get_traced_memory()
+
+    finally:
+        tracemalloc.stop()
+
+    # Ensure both seeded runs agree.
+    if (
+        (result is None) != second_failed
+        or c.group_operations != operations
+    ):
+        raise AssertionError(
+            "Repeat run differed despite fixed seed"
+        )
+
+    if (
+        result is not None
+        and result.k != second.k
+    ):
+        raise AssertionError(
+            "Repeat run recovered a different answer"
+        )
+
+    return {
+        "algorithm": algorithm,
+        "trial": trial,
+        "success": result is not None,
+        "n": instance.n,
+        "group_operations": operations,
+        "point_additions": c.additions,
+        "point_doublings": c.doublings,
+        "stored_states": (
+            result.stored_points
+            if algorithm == "BSGS"
+            else 3
+        ),
+        "elapsed_ms": elapsed_ms,
+        "peak_python_bytes": peak,
+        "rounds": (
+            result.rounds
+            if result is not None and algorithm != "BSGS"
+            else error.rounds if error is not None else ""
+        ),
+        "restarts": (
+            result.restarts
+            if result is not None and algorithm != "BSGS"
+            else error.attempts if error is not None else 0
+        ),
+        "seed": seed,
+    }
 
 
-def save_csv(path: Path, rows: list[dict]) -> None:
+# ============================================================
+# CSV EXPORT
+# ============================================================
+
+def write_csv(path: Path, rows: list[dict]):
     if not rows:
         return
 
-    with path.open("w", newline="", encoding="utf-8") as file:
+    with path.open(
+        "w", newline="", encoding="utf-8"
+    ) as file:
+
         writer = csv.DictWriter(
             file,
-            fieldnames=list(rows[0].keys()),
+            fieldnames=list(rows[0])
         )
 
         writer.writeheader()
         writer.writerows(rows)
 
 
-# -----------------------------
-# MAIN EXPERIMENT
-# -----------------------------
+# ============================================================
+# STATISTICAL SUMMARY
+# ============================================================
 
-def main():
-    OUTPUT_DIR.mkdir(exist_ok=True)
+def summarize(rows: list[dict]) -> list[dict]:
+    summaries = []
 
-    trial_rows = []
-    instance_rows = []
+    keys = sorted({
+        (r["algorithm"], r["n"])
+        for r in rows
+    })
 
-    for p in FIELD_PRIMES:
+    for algo, n in keys:
 
-        instance = generate_instance(
-            p=p,
-            seed=MASTER_SEED + p,
-        )
+        group = [
+            r for r in rows
+            if r["algorithm"] == algo
+            and r["n"] == n
+        ]
 
-        print(
-            f"\nField p={p}, "
-            f"group order={instance.curve_order}, "
-            f"subgroup order n={instance.n}"
-        )
+        ok = [
+            r for r in group
+            if r["success"]
+        ]
 
-        instance_rows.append({
-            "p": p,
-            "a": instance.curve.a,
-            "b": instance.curve.b,
-            "curve_order": instance.curve_order,
-            "subgroup_order": instance.n,
-            "P": str(instance.P),
-            "Q": str(instance.Q),
-            "secret_k": instance.secret,
+        costs = [
+            r["group_operations"] for r in ok
+        ]
+
+        failed = [
+            r for r in group
+            if not r["success"]
+        ]
+
+        summaries.append({
+            "algorithm": algo,
+            "n": n,
+            "trials": len(group),
+            "successes": len(ok),
+            "failures": len(failed),
+            "success_rate": len(ok) / len(group),
+
+            "mean_operations_success": (
+                statistics.mean(costs)
+                if costs else ""
+            ),
+
+            "median_operations_success": (
+                statistics.median(costs)
+                if costs else ""
+            ),
+
+            "sd_operations_success": (
+                statistics.stdev(costs)
+                if len(costs) > 1
+                else 0 if costs else ""
+            ),
+
+            "mean_runtime_ms_success": (
+                statistics.mean(
+                    r["elapsed_ms"] for r in ok
+                ) if ok else ""
+            ),
+
+            "mean_peak_python_bytes_success": (
+                statistics.mean(
+                    r["peak_python_bytes"] for r in ok
+                ) if ok else ""
+            ),
+
+            "mean_stored_states_success": (
+                statistics.mean(
+                    r["stored_states"] for r in ok
+                ) if ok else ""
+            ),
+
+            "normalized_operations_success": (
+                statistics.mean(costs) / sqrt(n)
+                if costs else ""
+            ),
+
+            "mean_failed_attempt_operations": (
+                statistics.mean(
+                    r["group_operations"] for r in failed
+                ) if failed else ""
+            ),
         })
 
-        # One deterministic BSGS run.
-        bsgs_row = measure_bsgs(instance)
-        trial_rows.append(bsgs_row)
+    return summaries
 
-        print(
-            f"  BSGS: {bsgs_row['group_operations']} "
-            "operations"
-        )
 
-        # Multiple randomized Pollard rho runs.
-        for trial in range(1, RHO_TRIALS + 1):
+# ============================================================
+# MAIN EXPERIMENT
+# ============================================================
 
-            seed = MASTER_SEED + p * 1000 + trial
+def run(
+    field_primes=FIELD_PRIMES,
+    instances_per_field=INSTANCES_PER_FIELD,
+    rho_trials=RHO_TRIALS,
+    output_dir=OUTPUT_DIR
+):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-            rho_row = measure_rho(
-                instance, trial, seed
+    instance_rows = []
+    trial_rows = []
+
+    for p in field_primes:
+
+        for index in range(instances_per_field):
+
+            instance = generate_instance(
+                p,
+                seed=MASTER_SEED + p*10000 + index
             )
 
-            trial_rows.append(rho_row)
+            instance_id = f"p{p}_i{index}"
 
-        rho_successes = sum(
-            row["success"]
-            for row in trial_rows
-            if row["algorithm"] == "Pollard rho"
-            and row["n"] == instance.n
-        )
+            print(
+                f"{instance_id}: subgroup n={instance.n}",
+                flush=True
+            )
 
-        print(
-            f"  Rho: {rho_successes}/{RHO_TRIALS} "
-            "successful trials"
-        )
+            instance_rows.append({
+                "instance_id": instance_id,
+                "p": p,
+                "a": instance.curve.a,
+                "b": instance.curve.b,
+                "curve_order": instance.curve_order,
+                "subgroup_order": instance.n,
+                "P": repr(instance.P),
+                "Q": repr(instance.Q),
+                "secret_k": instance.secret,
+            })
+
+            # BSGS: one deterministic run.
+            row = measure(
+                instance, "BSGS", 1, seed=0
+            )
+
+            trial_rows.append({
+                "instance_id": instance_id,
+                **row
+            })
+
+            # Pollard rho: randomized repetitions.
+            for trial in range(1, rho_trials + 1):
+
+                seed = (
+                    MASTER_SEED
+                    + p*1_000_000
+                    + index*10_000
+                    + trial
+                )
+
+                row = measure(
+                    instance,
+                    "Pollard rho",
+                    trial,
+                    seed
+                )
+
+                trial_rows.append({
+                    "instance_id": instance_id,
+                    **row
+                })
 
     summary_rows = summarize(trial_rows)
 
-    save_csv(OUTPUT_DIR / "instances.csv", instance_rows)
-    save_csv(OUTPUT_DIR / "trials.csv", trial_rows)
-    save_csv(OUTPUT_DIR / "summary.csv", summary_rows)
+    write_csv(
+        output_dir / "instances.csv",
+        instance_rows
+    )
 
-    print("\nExperiment completed.")
-    print("Results saved in:", OUTPUT_DIR.resolve())
+    write_csv(
+        output_dir / "trials.csv",
+        trial_rows
+    )
 
-    print("\nSummary:")
-    for row in summary_rows:
-        print(
-            f"{row['algorithm']:12s} "
-            f"n={row['n']:6d} "
-            f"mean operations={row['mean_operations']:9.1f} "
-            f"T/sqrt(n)={row['normalized_operations']:.3f}"
-        )
+    write_csv(
+        output_dir / "summary.csv",
+        summary_rows
+    )
+
+    print(
+        f"Saved {len(trial_rows)} trial rows "
+        f"to {output_dir.resolve()}"
+    )
+
+    return instance_rows, trial_rows, summary_rows
 
 
 if __name__ == "__main__":
-    main()
+    run()
